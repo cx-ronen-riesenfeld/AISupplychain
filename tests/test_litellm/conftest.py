@@ -15,6 +15,11 @@ import pytest
 sys.path.insert(
     0, os.path.abspath("../..")
 )  # Adds the parent directory to the system path
+
+# Bundled model_prices (setdefault, unset-only). Applies to all tests/test_litellm;
+# scoping to mistral/ only would need deferring `import litellm` here.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "true")
+
 import asyncio
 
 import litellm
