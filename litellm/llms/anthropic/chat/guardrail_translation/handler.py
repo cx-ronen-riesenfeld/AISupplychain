@@ -340,19 +340,12 @@ class AnthropicMessagesHandler(BaseTranslation):
                 if user_metadata:
                     request_data["litellm_metadata"] = user_metadata
 
-            inputs = GenericGuardrailAPIInputs(texts=texts_to_check)
-            if images_to_check:
-                inputs["images"] = images_to_check
-            if tool_calls_to_check:
-                inputs["tool_calls"] = tool_calls_to_check
-            # Include model information from the response if available
-            response_model = None
-            if isinstance(response, dict):
-                response_model = response.get("model")
-            elif hasattr(response, "model"):
-                response_model = getattr(response, "model", None)
-            if response_model:
-                inputs["model"] = response_model
+            inputs = self._build_output_guardrail_inputs(
+                response=response,
+                texts_to_check=texts_to_check,
+                images_to_check=images_to_check,
+                tool_calls_to_check=tool_calls_to_check,
+            )
 
             guardrailed_inputs = await guardrail_to_apply.apply_guardrail(
                 inputs=inputs,
@@ -375,6 +368,28 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
 
         return response
+
+    def _build_output_guardrail_inputs(
+        self,
+        response: Any,
+        texts_to_check: List[str],
+        images_to_check: List[str],
+        tool_calls_to_check: List[ChatCompletionToolCallChunk],
+    ) -> GenericGuardrailAPIInputs:
+        """Build guardrail inputs dict, including model info extracted from the response."""
+        inputs = GenericGuardrailAPIInputs(texts=texts_to_check)
+        if images_to_check:
+            inputs["images"] = images_to_check
+        if tool_calls_to_check:
+            inputs["tool_calls"] = tool_calls_to_check
+        response_model = None
+        if isinstance(response, dict):
+            response_model = response.get("model")
+        elif hasattr(response, "model"):
+            response_model = getattr(response, "model", None)
+        if response_model:
+            inputs["model"] = response_model
+        return inputs
 
     async def process_output_streaming_response(
         self,

@@ -237,19 +237,7 @@ class A2AGuardrailHandler(BaseTranslation):
         from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 
         # Parse each item; keep alignment with responses_so_far (None where unparseable)
-        parsed: List[Optional[Dict[str, Any]]] = [None] * len(responses_so_far)
-        for i, item in enumerate(responses_so_far):
-            if isinstance(item, dict):
-                obj = item
-            elif isinstance(item, str):
-                try:
-                    obj = json.loads(item.strip())
-                except (json.JSONDecodeError, TypeError):
-                    continue
-            else:
-                continue
-            if isinstance(obj.get("result"), dict):
-                parsed[i] = obj
+        parsed = self._parse_a2a_response_items(responses_so_far)
 
         valid_parsed = [(i, obj) for i, obj in enumerate(parsed) if obj is not None]
         if not valid_parsed:
@@ -336,6 +324,26 @@ class A2AGuardrailHandler(BaseTranslation):
                 responses_so_far[i] = json.dumps(parsed[i]) + "\n"
 
         return responses_so_far
+
+    def _parse_a2a_response_items(
+        self,
+        responses_so_far: List[Any],
+    ) -> List[Optional[Dict[str, Any]]]:
+        """Parse each item in responses_so_far into dicts, keeping index alignment."""
+        parsed: List[Optional[Dict[str, Any]]] = [None] * len(responses_so_far)
+        for i, item in enumerate(responses_so_far):
+            if isinstance(item, dict):
+                obj = item
+            elif isinstance(item, str):
+                try:
+                    obj = json.loads(item.strip())
+                except (json.JSONDecodeError, TypeError):
+                    continue
+            else:
+                continue
+            if isinstance(obj.get("result"), dict):
+                parsed[i] = obj
+        return parsed
 
     def _extract_texts_from_result(
         self,
