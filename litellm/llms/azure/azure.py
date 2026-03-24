@@ -41,6 +41,7 @@ from .common_utils import (
     get_azure_ad_token_from_oidc,
     process_azure_headers,
     select_azure_base_url_or_endpoint,
+    validate_azure_request_payload,
 )
 from .image_generation import get_azure_image_generation_config
 
@@ -143,6 +144,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         - call chat.completions.create.with_raw_response when litellm.return_response_headers is True
         - call chat.completions.create by default
         """
+        data = validate_azure_request_payload(data)
         try:
             raw_response = azure_client.chat.completions.with_raw_response.create(
                 **data, timeout=timeout
@@ -168,6 +170,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         - call chat.completions.create by default
         """
         start_time = time.time()
+        data = validate_azure_request_payload(data)
         try:
             raw_response = await azure_client.chat.completions.with_raw_response.create(
                 **data, timeout=timeout
@@ -306,6 +309,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     litellm_params=litellm_params,
                 )
             else:
+                data = validate_azure_request_payload(data)
                 ## LOGGING
                 logging_obj.pre_call(
                     input=messages,
@@ -402,6 +406,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
     ):
         response = None
         try:
+            data = validate_azure_request_payload(data)
             # setting Azure client
             azure_client = self.get_azure_openai_client(
                 api_version=api_version,
@@ -543,6 +548,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 status_code=500,
                 message="azure_client is not an instance of AzureOpenAI or OpenAI",
             )
+        data = validate_azure_request_payload(data)
         ## LOGGING
         logging_obj.pre_call(
             input=data["messages"],
@@ -587,6 +593,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         litellm_params: Optional[dict] = {},
     ):
         try:
+            data = validate_azure_request_payload(data)
             azure_client = self.get_azure_openai_client(
                 api_version=api_version,
                 api_base=api_base,
@@ -668,6 +675,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
     ) -> EmbeddingResponse:
         response = None
         try:
+            data = validate_azure_request_payload(data)
             openai_aclient = self.get_azure_openai_client(
                 api_version=api_version,
                 api_base=api_base,
@@ -793,6 +801,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     litellm_params=litellm_params,
                     api_base=api_base,
                 )
+            data = validate_azure_request_payload(data)
             azure_client = self.get_azure_openai_client(
                 api_version=api_version,
                 api_base=api_base,
@@ -825,7 +834,12 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 original_response=response,
             )
 
-            return convert_to_model_response_object(response_object=response.model_dump(), model_response_object=model_response, response_type="embedding", _response_headers=process_azure_headers(headers))  # type: ignore
+            return convert_to_model_response_object(
+                response_object=response.model_dump(),
+                model_response_object=model_response,
+                response_type="embedding",
+                _response_headers=process_azure_headers(headers),
+            )  # type: ignore
         except AzureOpenAIError as e:
             raise e
         except Exception as e:
@@ -855,6 +869,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
 
         Alternative to needing a custom transport implementation
         """
+        data = validate_azure_request_payload(data)
         if client is None:
             _params = {}
             if timeout is not None:
@@ -969,6 +984,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
 
         Alternative to needing a custom transport implementation
         """
+        data = validate_azure_request_payload(data)
         if client is None:
             _params = {}
             if timeout is not None:
@@ -1252,7 +1268,18 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 is_async=False,
             )
             if aimg_generation is True:
-                return self.aimage_generation(data=data, input=input, logging_obj=logging_obj, model_response=model_response, api_key=api_key, client=client, azure_client_params=azure_client_params, timeout=timeout, headers=headers, model=model)  # type: ignore
+                return self.aimage_generation(
+                    data=data,
+                    input=input,
+                    logging_obj=logging_obj,
+                    model_response=model_response,
+                    api_key=api_key,
+                    client=client,
+                    azure_client_params=azure_client_params,
+                    timeout=timeout,
+                    headers=headers,
+                    model=model,
+                )  # type: ignore
 
             # Use the deployment name (model) for URL construction, not the base_model from data
             img_gen_api_base = self.create_azure_base_url(
@@ -1288,7 +1315,11 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 original_response=response,
             )
             # return response
-            return convert_to_model_response_object(response_object=response, model_response_object=model_response, response_type="image_generation")  # type: ignore
+            return convert_to_model_response_object(
+                response_object=response,
+                model_response_object=model_response,
+                response_type="image_generation",
+            )  # type: ignore
         except AzureOpenAIError as e:
             raise e
         except Exception as e:

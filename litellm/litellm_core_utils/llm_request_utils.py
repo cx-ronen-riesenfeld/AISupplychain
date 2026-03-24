@@ -1,4 +1,4 @@
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import litellm
 
@@ -28,6 +28,72 @@ def _ensure_extra_body_is_safe(extra_body: Optional[Dict]) -> Optional[Dict]:
                 extra_body["metadata"]["prompt"] = _prompt.__dict__
 
     return extra_body
+
+
+def contains_surrogate_code_point(value: str) -> bool:
+    return any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+
+
+def sanitize_surrogate_code_points(value: str) -> str:
+    if not contains_surrogate_code_point(value):
+        return value
+    return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _format_path_key(key: str) -> str:
+    return key.encode("unicode_escape").decode("ascii")
+
+
+def sanitize_request_payload(value: Any) -> Any:
+    if isinstance(value, str):
+        return sanitize_surrogate_code_points(value)
+
+    if isinstance(value, dict):
+        return {
+            (
+                sanitize_surrogate_code_points(key) if isinstance(key, str) else key
+            ): sanitize_request_payload(nested_value)
+            for key, nested_value in value.items()
+        }
+
+    if isinstance(value, list):
+        return [sanitize_request_payload(nested_value) for nested_value in value]
+
+    return value
+
+
+def find_surrogate_code_point_path(
+    value: Any,
+    path: str = "payload",
+) -> Optional[str]:
+    if isinstance(value, str):
+        if contains_surrogate_code_point(value):
+            return path
+        return None
+
+    if isinstance(value, dict):
+        for key, nested_value in value.items():
+            if isinstance(key, str) and contains_surrogate_code_point(key):
+                return f"{path}.{_format_path_key(key)}"
+            nested_path = find_surrogate_code_point_path(
+                nested_value,
+                path=f"{path}.{_format_path_key(key) if isinstance(key, str) else key}",
+            )
+            if nested_path is not None:
+                return nested_path
+        return None
+
+    if isinstance(value, list):
+        for index, nested_value in enumerate(value):
+            nested_path = find_surrogate_code_point_path(
+                nested_value,
+                path=f"{path}[{index}]",
+            )
+            if nested_path is not None:
+                return nested_path
+        return None
+
+    return None
 
 
 def pick_cheapest_chat_models_from_llm_provider(custom_llm_provider: str, n=1):
