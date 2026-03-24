@@ -1,10 +1,7 @@
 """Akto guardrail integration for LiteLLM proxy.
 
-Uses a two-config-entry pattern:
-  - akto-validate (pre_call): Checks request against Akto guardrails, blocks if flagged.
-  - akto-ingest (post_call): Sends request+response to Akto for data ingestion.
-
-For monitor-only mode, enable only akto-ingest without akto-validate.
+Mode:
+  - pre_call: Validates request against Akto guardrails, blocks if flagged.
 """
 
 import asyncio
@@ -38,10 +35,7 @@ DEFAULT_GUARDRAIL_TIMEOUT = 5
 
 
 class AktoGuardrail(CustomGuardrail):
-    """LiteLLM guardrail hook that validates and ingests LLM traffic via the Akto API."""
-
-    # Maps event_hook to the input_type it should handle; mismatches are no-ops
-    HOOK_TO_INPUT = {"pre_call": "request", "post_call": "response"}
+    """Validates LLM requests against Akto guardrails."""
 
     @staticmethod
     def get_config_model() -> Type["GuardrailConfigModel"]:
@@ -56,8 +50,6 @@ class AktoGuardrail(CustomGuardrail):
         self,
         akto_base_url: Optional[str] = None,
         akto_api_key: Optional[str] = None,
-        akto_account_id: Optional[str] = None,
-        akto_vxlan_id: Optional[str] = None,
         unreachable_fallback: Literal["fail_closed", "fail_open"] = "fail_closed",
         guardrail_timeout: Optional[int] = None,
         **kwargs: Any,
@@ -67,8 +59,6 @@ class AktoGuardrail(CustomGuardrail):
         Args:
             akto_base_url: Akto API base URL. Falls back to AKTO_GUARDRAIL_API_BASE env var.
             akto_api_key: Akto API key. Falls back to AKTO_API_KEY env var.
-            akto_account_id: Akto account ID. Falls back to AKTO_ACCOUNT_ID env var, then "1000000".
-            akto_vxlan_id: Akto VXLAN ID. Falls back to AKTO_VXLAN_ID env var, then "0".
             unreachable_fallback: Behavior when Akto is unreachable — block or allow.
             guardrail_timeout: HTTP timeout in seconds for Akto API calls.
         """
@@ -95,22 +85,40 @@ class AktoGuardrail(CustomGuardrail):
             "fail_closed", "fail_open"
         ] = unreachable_fallback
         self.guardrail_timeout = guardrail_timeout or DEFAULT_GUARDRAIL_TIMEOUT
-        self.akto_account_id = akto_account_id or os.environ.get(
-            "AKTO_ACCOUNT_ID", "1000000"
-        )
-        self.akto_vxlan_id = akto_vxlan_id or os.environ.get("AKTO_VXLAN_ID", "0")
+        self.akto_account_id = os.environ.get("AKTO_ACCOUNT_ID", "1000000")
+        self.akto_vxlan_id = os.environ.get("AKTO_VXLAN_ID", "0")
 
         kwargs["supported_event_hooks"] = [
             GuardrailEventHooks.pre_call,
-            GuardrailEventHooks.post_call,
         ]
         super().__init__(**kwargs)
 
-        verbose_proxy_logger.debug(
-            "Akto guardrail initialized: base_url=%s fallback=%s",
-            self.akto_base_url,
-            self.unreachable_fallback,
-        )
+    # ── Helpers ──
+
+    def schedule(self, coro) -> None:
+        """Schedule a fire-and-forget background task"""
+        task = asyncio.create_task(coro)
+        self.background_tasks.add(task)
+        task.add_done_callback(self.background_tasks.discard)
+
+    async def ingest_blocked_request(self, payload: dict) -> None:
+        """Fire-and-forget: ingest a blocked request to Akto for audit."""
+        try:
+            await self.async_handler.post(
+                url=f"{self.akto_base_url}{HTTP_PROXY_PATH}",
+                data=json.dumps(payload),
+                params={"akto_connector": AKTO_CONNECTOR_NAME, "ingest_data": "true"},
+                headers={
+                    "content-type": "application/json",
+                    "Authorization": self.akto_api_key,
+                },
+                timeout=self.guardrail_timeout,
+            )
+        except (httpx.RequestError, httpx.HTTPStatusError) as e:
+            # Fire-and-forget: log but never crash the request path
+            verbose_proxy_logger.error("Akto blocked-request ingest error: %s", e)
+
+    # ── Payload builders ──
 
     @staticmethod
     def resolve_metadata_value(request_data: Optional[dict], key: str) -> Optional[str]:
@@ -133,23 +141,6 @@ class AktoGuardrail(CustomGuardrail):
             metadata = {}
         route = metadata.get("user_api_key_request_route")
         return route if route else "/v1/chat/completions"
-
-    def prepare_headers(self) -> Dict[str, str]:
-        """Build HTTP headers for the Akto API call."""
-        return {
-            "content-type": "application/json",
-            "Authorization": self.akto_api_key,
-        }
-
-    @staticmethod
-    def build_query_params(*, guardrails: bool, ingest_data: bool) -> Dict[str, str]:
-        """Build query params that control Akto backend behavior (guardrail check and/or data ingestion)."""
-        params: Dict[str, str] = {"akto_connector": AKTO_CONNECTOR_NAME}
-        if guardrails:
-            params["guardrails"] = "true"
-        if ingest_data:
-            params["ingest_data"] = "true"
-        return params
 
     @staticmethod
     def build_request_headers(request_data: dict) -> Dict[str, str]:
@@ -242,23 +233,17 @@ class AktoGuardrail(CustomGuardrail):
         status_code: int = 200,
         include_response: bool = False,
     ) -> Dict[str, Any]:
-        """Build the flat MIRRORING payload sent to Akto's HTTP proxy endpoint.
-
-        All body fields use double-encoding: json.dumps({"body": json.dumps(actual_body)})
-        to match the canonical CLI hook format.
-        """
+        """Build the MIRRORING payload for Akto's HTTP proxy endpoint."""
         request_path = self.extract_request_path(request_data)
         request_headers = self.build_request_headers(request_data)
         request_body = self.build_request_body(inputs, request_data)
         tag = self.build_tag_metadata(request_data)
 
-        response_payload = json.dumps({})  # Empty body wrapper when no response yet
+        response_payload = json.dumps({})
         response_headers: Dict[str, str] = {}
         if include_response:
             response_body = self.build_response_body(inputs, request_data)
-            response_payload = json.dumps(
-                {"body": json.dumps(response_body)}
-            )  # Double-encoded
+            response_payload = json.dumps(response_body)
             response_headers = {"content-type": "application/json"}
 
         # Extract client IP from proxy headers
@@ -281,9 +266,7 @@ class AktoGuardrail(CustomGuardrail):
             "requestHeaders": json.dumps(request_headers),
             "responseHeaders": json.dumps(response_headers),
             "method": "POST",
-            "requestPayload": json.dumps(
-                {"body": json.dumps(request_body)}
-            ),  # Double-encoded
+            "requestPayload": json.dumps(request_body),
             "responsePayload": response_payload,
             "ip": ip,
             "destIp": "127.0.0.1",
@@ -305,35 +288,30 @@ class AktoGuardrail(CustomGuardrail):
             "contextSource": "AGENTIC",
         }
 
-    async def send_request(
-        self,
-        *,
-        guardrails: bool,
-        ingest_data: bool,
-        payload: dict,
-    ) -> httpx.Response:
-        """Send an HTTP POST to the Akto API endpoint."""
-        endpoint = f"{self.akto_base_url}{HTTP_PROXY_PATH}"
-        params = self.build_query_params(guardrails=guardrails, ingest_data=ingest_data)
-        headers = self.prepare_headers()
+    # ── HTTP ──
+
+    async def send_to_akto(self, payload: dict) -> httpx.Response:
+        """POST payload to Akto guardrail API for validation."""
         return await self.async_handler.post(
-            url=endpoint,
+            url=f"{self.akto_base_url}{HTTP_PROXY_PATH}",
             data=json.dumps(payload),
-            params=params,
-            headers=headers,
+            params={"akto_connector": AKTO_CONNECTOR_NAME, "guardrails": "true"},
+            headers={
+                "content-type": "application/json",
+                "Authorization": self.akto_api_key,
+            },
             timeout=self.guardrail_timeout,
         )
 
+    # ── Response parsing ──
+
     @staticmethod
     def handle_guardrail_response(response: httpx.Response) -> Tuple[bool, str]:
-        """Parse the Akto guardrail response. Returns (allowed, reason)."""
-        if response.status_code != 200:
-            verbose_proxy_logger.error("Akto returned HTTP %d", response.status_code)
-            raise httpx.HTTPStatusError(
-                f"Akto returned unexpected status {response.status_code}",
-                request=response.request,
-                response=response,
-            )
+        """Parse the Akto guardrail response. Returns (allowed, reason).
+
+        Note: Non-200 responses are already raised as httpx.HTTPStatusError
+        by AsyncHTTPHandler.post() before reaching this method.
+        """
         try:
             result = response.json()
         except (json.JSONDecodeError, ValueError) as e:
@@ -359,48 +337,6 @@ class AktoGuardrail(CustomGuardrail):
             str(guardrails_result.get("Reason", "")),
         )
 
-    def handle_unreachable(
-        self,
-        inputs: GenericGuardrailAPIInputs,
-        error: Exception,
-    ) -> GenericGuardrailAPIInputs:
-        """Handle Akto being unreachable based on fail_open/fail_closed config."""
-        if self.unreachable_fallback == "fail_open":
-            verbose_proxy_logger.critical(
-                "Akto unreachable (fail-open): %s",
-                str(error),
-                exc_info=error,
-            )
-            return inputs
-
-        verbose_proxy_logger.error("Akto unreachable (fail-closed): %s", str(error))
-        raise HTTPException(
-            status_code=503,
-            detail="Akto guardrail service unreachable",
-        )
-
-    async def fire_and_forget_request(
-        self,
-        *,
-        guardrails: bool,
-        ingest_data: bool,
-        payload: dict,
-    ) -> None:
-        """Send a request without awaiting it in the caller. Errors are logged, not raised."""
-        try:
-            response = await self.send_request(
-                guardrails=guardrails,
-                ingest_data=ingest_data,
-                payload=payload,
-            )
-            if response.status_code != 200:
-                verbose_proxy_logger.error(
-                    "Akto fire-and-forget returned HTTP %d",
-                    response.status_code,
-                )
-        except Exception as e:
-            verbose_proxy_logger.error("Akto fire-and-forget error: %s", str(e))
-
     @log_guardrail_information
     async def apply_guardrail(
         self,
@@ -409,84 +345,41 @@ class AktoGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj=None,
     ) -> GenericGuardrailAPIInputs:
-        """Main entry point called by LiteLLM's guardrail framework.
-
-        Pre_call (input_type="request"):
-          - Awaits guardrail check. If blocked, fires off ingest with 403 marker and raises.
-        Post_call (input_type="response"):
-          - Fire-and-forget combined guardrail + ingest call.
-        """
-        # Skip if this hook doesn't handle the current input_type
-        expected = self.HOOK_TO_INPUT.get(str(self.event_hook))
-        if expected and expected != input_type:
+        """Pre_call: validate request against Akto guardrails, block if flagged."""
+        if input_type != "request":
             return inputs
 
-        if input_type == "request":
-            # Pre_call: awaited guardrail check (no ingestion)
-            payload = self.build_akto_payload(
-                inputs, request_data, include_response=False
+        payload = self.build_akto_payload(inputs, request_data)
+        try:
+            response = await self.send_to_akto(payload)
+            allowed, reason = self.handle_guardrail_response(response)
+        except HTTPException:
+            raise
+        except (httpx.RequestError, httpx.HTTPStatusError) as e:
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            verbose_proxy_logger.error("Akto error (status=%s): %s", status, e)
+            if self.unreachable_fallback == "fail_open":
+                return inputs
+            raise HTTPException(
+                status_code=503, detail="Akto guardrail service unreachable"
             )
-            try:
-                response = await self.send_request(
-                    guardrails=True,
-                    ingest_data=False,
-                    payload=payload,
-                )
-                allowed, reason = self.handle_guardrail_response(response)
-            except HTTPException:
-                raise
-            except (httpx.RequestError, httpx.HTTPStatusError) as e:
-                return self.handle_unreachable(
-                    inputs=inputs,
-                    error=e,
-                )
 
-            if not allowed:
-                # Build a blocked marker payload with 403 status and reason
-                blocked_payload = self.build_akto_payload(
-                    inputs,
-                    request_data,
-                    include_response=False,
-                    status_code=403,
-                )
-                blocked_payload["responsePayload"] = json.dumps(
-                    {
-                        "body": json.dumps(
-                            {"x-blocked-by": "Akto Proxy", "reason": reason}
-                        ),
-                    }
-                )
-                blocked_payload["responseHeaders"] = json.dumps(
-                    {"content-type": "application/json"},
-                )
-                # Fire-and-forget ingest of the blocked request, then raise 403
-                task = asyncio.create_task(
-                    self.fire_and_forget_request(
-                        guardrails=False,
-                        ingest_data=True,
-                        payload=blocked_payload,
-                    )
-                )
-                self.background_tasks.add(task)
-                task.add_done_callback(self.background_tasks.discard)
-                raise HTTPException(
-                    status_code=403,
-                    detail=reason or "Blocked by Akto Guardrails",
-                )
-
-        elif input_type == "response":
-            # Post_call: fire-and-forget combined guardrail + ingest
-            payload = self.build_akto_payload(
-                inputs, request_data, include_response=True
+        if not allowed:
+            blocked_payload = self.build_akto_payload(
+                inputs, request_data, status_code=403
             )
-            task = asyncio.create_task(
-                self.fire_and_forget_request(
-                    guardrails=True,
-                    ingest_data=True,
-                    payload=payload,
-                )
+            blocked_payload["responsePayload"] = json.dumps(
+                {"x-blocked-by": "Akto Proxy", "reason": reason}
             )
-            self.background_tasks.add(task)
-            task.add_done_callback(self.background_tasks.discard)
+            blocked_payload["responseHeaders"] = json.dumps(
+                {"content-type": "application/json"}
+            )
+            self.schedule(self.ingest_blocked_request(blocked_payload))
+            detail = (
+                f"Blocked by Akto Guardrails: {reason}"
+                if reason
+                else "Blocked by Akto Guardrails"
+            )
+            raise HTTPException(status_code=403, detail=detail)
 
         return inputs
