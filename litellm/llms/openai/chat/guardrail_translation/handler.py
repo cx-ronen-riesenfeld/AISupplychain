@@ -18,7 +18,11 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union, cast
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
+from litellm.litellm_core_utils.core_helpers import remove_items_at_indices
+from litellm.llms.base_llm.guardrail_translation.base_translation import (
+    GUARDRAIL_DELETED_KEY,
+    BaseTranslation,
+)
 from litellm.main import stream_chunk_builder
 from litellm.types.llms.openai import ChatCompletionToolParam
 from litellm.types.utils import (
@@ -106,7 +110,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             )
 
             guardrailed_texts = guardrailed_inputs.get("texts", [])
-            guardrailed_tool_calls = guardrailed_inputs.get("tool_calls", [])
+            guardrailed_tool_calls = guardrailed_inputs.get("tool_calls")
             guardrailed_tools = guardrailed_inputs.get("tools")
             if guardrailed_tools is not None:
                 data["tools"] = guardrailed_tools
@@ -120,12 +124,18 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 )
 
             # Step 4: Apply guardrailed tool calls back to messages
-            if guardrailed_tool_calls:
-                # Note: The guardrail may modify tool_calls_to_check in place
-                # or we may need to handle returned tool calls differently
+            # Only apply modifications/deletions when guardrail_handles_tool_calls is True.
+            # Note: `is not None` (not `or`) so an empty list from the guardrail
+            # correctly signals "all tool calls deleted" rather than falling back.
+            if tool_calls_to_check and guardrail_to_apply.guardrail_handles_tool_calls:
+                resolved_tool_calls = (
+                    guardrailed_tool_calls
+                    if guardrailed_tool_calls is not None
+                    else tool_calls_to_check
+                )
                 await self._apply_guardrail_responses_to_input_tool_calls(
                     messages=messages,
-                    tool_calls=guardrailed_tool_calls,  # type: ignore
+                    tool_calls=resolved_tool_calls,  # type: ignore
                     task_mappings=tool_call_task_mappings,
                 )
 
@@ -209,7 +219,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
         Override this method to customize how text responses are applied.
         """
-        for task_idx, guardrail_response in enumerate(responses):
+        for task_idx in range(min(len(responses), len(task_mappings))):
+            guardrail_response = responses[task_idx]
             mapping = task_mappings[task_idx]
             msg_idx = cast(int, mapping[0])
             content_idx_optional = cast(Optional[int], mapping[1])
@@ -243,16 +254,49 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
         Override this method to customize how tool call responses are applied.
         """
+        # Collect indices to delete, grouped by msg_idx
+        deletions_by_msg: Dict[int, List[int]] = {}
+
         for task_idx, (msg_idx, tool_call_idx) in enumerate(task_mappings):
             if task_idx < len(tool_calls):
                 guardrailed_tool_call = tool_calls[task_idx]
+
+                is_deleted = False
+                if isinstance(guardrailed_tool_call, dict):
+                    is_deleted = (
+                        guardrailed_tool_call.get(GUARDRAIL_DELETED_KEY) is True
+                    )
+                elif hasattr(guardrailed_tool_call, GUARDRAIL_DELETED_KEY):
+                    is_deleted = (
+                        getattr(guardrailed_tool_call, GUARDRAIL_DELETED_KEY) is True
+                    )
+
+                if is_deleted:
+                    deletions_by_msg.setdefault(msg_idx, []).append(tool_call_idx)
+                    continue
+
+                # Strip internal metadata before writing back
+                if isinstance(guardrailed_tool_call, dict):
+                    guardrailed_tool_call.pop(GUARDRAIL_DELETED_KEY, None)
+
                 message_tool_calls = messages[msg_idx].get("tool_calls", None)
                 if message_tool_calls is not None and isinstance(
                     message_tool_calls, list
                 ):
                     if tool_call_idx < len(message_tool_calls):
-                        # Replace the tool call with the guardrailed version
                         message_tool_calls[tool_call_idx] = guardrailed_tool_call
+
+        # Apply deletions in reverse index order to preserve indices
+        for msg_idx, indices_to_delete in deletions_by_msg.items():
+            message_tool_calls = messages[msg_idx].get("tool_calls", None)
+            if message_tool_calls is not None and isinstance(message_tool_calls, list):
+                remove_items_at_indices(message_tool_calls, indices_to_delete)
+
+                if not message_tool_calls:
+                    messages[msg_idx].pop("tool_calls", None)
+                    # Ensure message remains valid for the API
+                    if messages[msg_idx].get("content") is None:
+                        messages[msg_idx]["content"] = ""
 
     async def process_output_response(
         self,
@@ -278,13 +322,6 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             - String content: choice.message.content = "text here"
             - List content: choice.message.content = [{"type": "text", "text": "text here"}, ...]
         """
-
-        # Step 0: Check if response has any text content to process
-        if not self._has_text_content(response):
-            verbose_proxy_logger.warning(
-                "OpenAI Chat Completions: No text content in response, skipping guardrail"
-            )
-            return response
 
         texts_to_check: List[str] = []
         images_to_check: List[str] = []
@@ -344,7 +381,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             guardrailed_texts = guardrailed_inputs.get("texts", [])
 
             # Step 3: Map guardrail responses back to original response structure
-            if guardrailed_texts and texts_to_check:
+            if guardrailed_texts:
                 await self._apply_guardrail_responses_to_output_texts(
                     response=response,
                     responses=guardrailed_texts,
@@ -352,10 +389,19 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 )
 
             # Step 4: Apply guardrailed tool calls back to response
-            if tool_calls_to_check:
+            # Only apply modifications/deletions when guardrail_handles_tool_calls is True.
+            # Note: `is not None` (not `or`) so an empty list from the guardrail
+            # correctly signals "all tool calls deleted" rather than falling back.
+            guardrailed_tool_calls = guardrailed_inputs.get("tool_calls")
+            if tool_calls_to_check and guardrail_to_apply.guardrail_handles_tool_calls:
+                resolved_tool_calls = (
+                    guardrailed_tool_calls
+                    if guardrailed_tool_calls is not None
+                    else tool_calls_to_check
+                )
                 await self._apply_guardrail_responses_to_output_tool_calls(
                     response=response,
-                    tool_calls=tool_calls_to_check,
+                    tool_calls=resolved_tool_calls,  # type: ignore
                     task_mappings=tool_call_task_mappings,
                 )
 
@@ -549,40 +595,28 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         self, response: Union["ModelResponse", "ModelResponseStream"]
     ) -> bool:
         """
-        Check if response has any text content or tool calls to process.
+        Check if response has any text content to process.
 
-        Override this method to customize text content detection.
+        Note: this is only used in the streaming path. Tool calls are NOT
+        checked here — they are gated by guardrail_handles_tool_calls in the
+        non-streaming process_output_response path instead.
         """
         from litellm.types.utils import ModelResponse, ModelResponseStream
 
         if isinstance(response, ModelResponse):
             for choice in response.choices:
                 if isinstance(choice, litellm.Choices):
-                    # Check for text content
                     if choice.message.content and isinstance(
                         choice.message.content, str
                     ):
                         return True
-                    # Check for tool calls
-                    if choice.message.tool_calls and isinstance(
-                        choice.message.tool_calls, list
-                    ):
-                        if len(choice.message.tool_calls) > 0:
-                            return True
         elif isinstance(response, ModelResponseStream):
             for streaming_choice in response.choices:
                 if isinstance(streaming_choice, litellm.StreamingChoices):
-                    # Check for text content
                     if streaming_choice.delta.content and isinstance(
                         streaming_choice.delta.content, str
                     ):
                         return True
-                    # Check for tool calls
-                    if streaming_choice.delta.tool_calls and isinstance(
-                        streaming_choice.delta.tool_calls, list
-                    ):
-                        if len(streaming_choice.delta.tool_calls) > 0:
-                            return True
         return False
 
     def _extract_output_text_images_and_tool_calls(
@@ -685,9 +719,14 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         """
         Apply guardrail text responses back to output response.
 
-        Override this method to customize how text responses are applied.
+        Mapped texts (indices within task_mappings) replace existing content.
+        Extra texts (beyond task_mappings length) are appended as new content
+        on the first choice — this allows guardrails to inject replacement text
+        into tool-call-only responses that originally had no text.
         """
-        for task_idx, guardrail_response in enumerate(responses):
+        # Apply mapped texts back to their original locations
+        for task_idx in range(min(len(responses), len(task_mappings))):
+            guardrail_response = responses[task_idx]
             mapping = task_mappings[task_idx]
             choice_idx = cast(int, mapping[0])
             content_idx_optional = cast(Optional[int], mapping[1])
@@ -707,6 +746,21 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 # Replace specific text item in list content
                 choice.message.content[content_idx_optional]["text"] = guardrail_response  # type: ignore
 
+        # Append extra texts as new content on the first choice.
+        # Note: for n>1 responses, extras always target choices[0].
+        if len(responses) > len(task_mappings) and response.choices:
+            choice = response.choices[0]
+            extra_texts = responses[len(task_mappings) :]
+            if choice.message.content is None:
+                # Set the first extra as the content, then append the rest
+                choice.message.content = extra_texts[0]
+                extra_texts = extra_texts[1:]
+            for extra_text in extra_texts:
+                if isinstance(choice.message.content, str):
+                    choice.message.content += "\n" + extra_text
+                elif isinstance(choice.message.content, list):
+                    choice.message.content.append({"type": "text", "text": extra_text})
+
     async def _apply_guardrail_responses_to_output_tool_calls(
         self,
         response: "ModelResponse",
@@ -716,14 +770,36 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         """
         Apply guardrailed tool calls back to output response.
 
-        The guardrail may have modified the tool_calls list in place,
-        so we apply the modified tool calls back to the original response.
-
-        Override this method to customize how tool call responses are applied.
+        Two-pass approach:
+        1. Modify pass: update tool calls with modified arguments/name
+        2. Delete pass: remove tool calls marked with guardrail_deleted,
+           set tool_calls to None and finish_reason to "stop" if all removed
         """
+        # Collect indices to delete, grouped by choice_idx
+        deletions_by_choice: Dict[int, List[int]] = {}
+
         for task_idx, (choice_idx, tool_call_idx) in enumerate(task_mappings):
             if task_idx < len(tool_calls):
                 guardrailed_tool_call = tool_calls[task_idx]
+
+                is_deleted = False
+                if isinstance(guardrailed_tool_call, dict):
+                    is_deleted = (
+                        guardrailed_tool_call.get(GUARDRAIL_DELETED_KEY) is True
+                    )
+                elif hasattr(guardrailed_tool_call, GUARDRAIL_DELETED_KEY):
+                    is_deleted = (
+                        getattr(guardrailed_tool_call, GUARDRAIL_DELETED_KEY) is True
+                    )
+
+                if is_deleted:
+                    deletions_by_choice.setdefault(choice_idx, []).append(tool_call_idx)
+                    continue
+
+                # Strip internal metadata before field-level writeback
+                if isinstance(guardrailed_tool_call, dict):
+                    guardrailed_tool_call.pop(GUARDRAIL_DELETED_KEY, None)
+
                 choice = cast(Choices, response.choices[choice_idx])
                 choice_tool_calls = choice.message.tool_calls
 
@@ -731,9 +807,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     choice_tool_calls, list
                 ):
                     if tool_call_idx < len(choice_tool_calls):
-                        # Update the tool call with guardrailed version
                         existing_tool_call = choice_tool_calls[tool_call_idx]
-                        # Update object attributes (output responses always have typed objects)
                         if "function" in guardrailed_tool_call:
                             func_dict = guardrailed_tool_call["function"]
                             if "arguments" in func_dict:
@@ -742,6 +816,18 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                                 ]
                             if "name" in func_dict:
                                 existing_tool_call.function.name = func_dict["name"]
+
+        # Apply deletions in reverse index order to preserve indices
+        for choice_idx, indices_to_delete in deletions_by_choice.items():
+            choice = response.choices[choice_idx]
+            choice_tool_calls = choice.message.tool_calls
+            if choice_tool_calls is not None and isinstance(choice_tool_calls, list):
+                remove_items_at_indices(choice_tool_calls, indices_to_delete)
+
+                if not choice_tool_calls:
+                    choice.message.tool_calls = None
+                    if choice.finish_reason == "tool_calls":
+                        choice.finish_reason = "stop"
 
     async def _apply_guardrail_responses_to_output_streaming(
         self,

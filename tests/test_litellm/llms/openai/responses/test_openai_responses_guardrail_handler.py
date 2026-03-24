@@ -16,7 +16,6 @@ sys.path.insert(
     0, os.path.abspath("../../../../../..")
 )  # Adds the parent directory to the system path
 
-from fastapi import HTTPException
 from openai.types.responses import ResponseFunctionToolCall
 
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -41,14 +40,12 @@ class MockGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         """
         For requests: Append [GUARDRAILED] to text
-        For responses: Block by raising HTTPException (masking responses is no longer supported)
+        For responses: Block by raising ValueError
         """
         texts = inputs.get("texts", [])
         if input_type == "response":
-            # Responses should be blocked, not masked
-            raise HTTPException(
-                status_code=400,
-                detail={"error": "Response blocked by guardrail", "texts": texts},
+            raise ValueError(
+                f"Response blocked by guardrail: {texts}"
             )
         # For requests, we can still mask/transform
         inputs["texts"] = [f"{text} [GUARDRAILED]" for text in texts]
@@ -217,11 +214,8 @@ class TestOpenAIResponsesHandlerOutputProcessing:
         )
 
         # Response should be blocked, not masked
-        with pytest.raises(HTTPException) as exc_info:
+        with pytest.raises(ValueError, match="Response blocked by guardrail"):
             await handler.process_output_response(response, guardrail)
-
-        assert exc_info.value.status_code == 400
-        assert "Response blocked by guardrail" in str(exc_info.value.detail)
 
     @pytest.mark.asyncio
     async def test_process_output_response_multiple_items(self):
@@ -263,11 +257,8 @@ class TestOpenAIResponsesHandlerOutputProcessing:
         )
 
         # Response should be blocked, not masked
-        with pytest.raises(HTTPException) as exc_info:
+        with pytest.raises(ValueError, match="Response blocked by guardrail"):
             await handler.process_output_response(response, guardrail)
-
-        assert exc_info.value.status_code == 400
-        assert "Response blocked by guardrail" in str(exc_info.value.detail)
 
     @pytest.mark.asyncio
     async def test_process_output_response_multiple_content_items(self):
@@ -301,11 +292,8 @@ class TestOpenAIResponsesHandlerOutputProcessing:
         )
 
         # Response should be blocked, not masked
-        with pytest.raises(HTTPException) as exc_info:
+        with pytest.raises(ValueError, match="Response blocked by guardrail"):
             await handler.process_output_response(response, guardrail)
-
-        assert exc_info.value.status_code == 400
-        assert "Response blocked by guardrail" in str(exc_info.value.detail)
 
     @pytest.mark.asyncio
     async def test_process_output_response_with_dict_format(self):
@@ -338,11 +326,8 @@ class TestOpenAIResponsesHandlerOutputProcessing:
         )
 
         # Response should be blocked, not masked
-        with pytest.raises(HTTPException) as exc_info:
+        with pytest.raises(ValueError, match="Response blocked by guardrail"):
             await handler.process_output_response(response, guardrail)
-
-        assert exc_info.value.status_code == 400
-        assert "Response blocked by guardrail" in str(exc_info.value.detail)
 
     @pytest.mark.asyncio
     async def test_process_output_response_no_text_content(self):
@@ -628,13 +613,12 @@ class TestOpenAIResponsesHandlerToolCallExtraction:
 
     @pytest.mark.asyncio
     async def test_process_output_response_with_tool_calls(self):
-        """Test processing output response containing function tool calls"""
+        """Tool-call-only response reaches guardrail for inspection"""
         handler = OpenAIResponsesHandler()
         guardrail = MockGuardrail(guardrail_name="test")
 
-        # Create a full response matching user's provided structure
         response = ResponsesAPIResponse(
-            id="resp_zlasw86v56zobnneYprKIagz33tpQeh7arqL9mrI1oec47HNQLGz0VL0PpM9z67EADHExs7UjtyGqpoBKcM9oR6icMGx826UsXnlvu3ZvIyrVA1CaMgeaMo9H5DdQMhvmXtriqXpikuyYbIsko97x8GvtBIoSCcovM9s5KCwJ4eWSjfr51d6-GwLIMkCNbQI6AN11uYyIKrIfCt_9j7FZdBnRHhZ0_zE7E1LYWQPm9G9_nPmTyh9FXNLUZ9Uib1SejrCetPargnpQeBibaXqPoj_pXFKvgc-_-znG5IWEsM8WH9Pjbm6uWEwpUiCxt8yfjQGEADqaluLAts1mnzQVEhCtZbU67QG3ebSG-rXtBw511f2pJPzZ8kI4hPISmZL8Co3LmIrdpmzzb02sQRoH3v4HCwzVGXgtRwRYkdpffebYElQWzvYDhqIHFHKNavfF8mC5AVPvPRA5h1Pf3utTf26",
+            id="resp_123",
             created_at=1764901066,
             model="gpt-4.1-mini-2025-04-14",
             object="response",
@@ -651,12 +635,9 @@ class TestOpenAIResponsesHandlerToolCallExtraction:
             ],
         )
 
-        # Response should be blocked since MockGuardrail blocks responses
-        with pytest.raises(HTTPException) as exc_info:
+        # MockGuardrail blocks responses — tool-call-only response should reach it
+        with pytest.raises(ValueError, match="Response blocked by guardrail"):
             await handler.process_output_response(response, guardrail)
-
-        assert exc_info.value.status_code == 400
-        assert "Response blocked by guardrail" in str(exc_info.value.detail)
 
     def test_extract_mixed_content_with_text_and_tool_calls(self):
         """Test extracting both text and tool calls from response"""
@@ -831,6 +812,301 @@ class MockPassThroughGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         """Simply return inputs unchanged"""
         return inputs
+
+
+class MockToolCallDeletionGuardrail(CustomGuardrail):
+    """Mock guardrail that marks specific tool calls for deletion via guardrail_deleted flag."""
+
+    def __init__(self, guardrail_name: str, indices_to_delete: Optional[List[int]] = None):
+        super().__init__(
+            guardrail_name=guardrail_name,
+            guardrail_handles_tool_calls=True,
+        )
+        self.indices_to_delete = indices_to_delete or []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = inputs.get("tool_calls", [])
+        for idx in self.indices_to_delete:
+            if idx < len(tool_calls):
+                if isinstance(tool_calls[idx], dict):
+                    tool_calls[idx]["guardrail_deleted"] = True
+        return inputs
+
+
+class TestOpenAIResponsesOutputToolCallDeletion:
+    """Test guardrail_deleted support for OpenAI Responses output tool calls."""
+
+    @pytest.mark.asyncio
+    async def test_partial_tool_call_deletion(self):
+        """One function_call output item deleted, message output remains."""
+        handler = OpenAIResponsesHandler()
+        guardrail = MockToolCallDeletionGuardrail(
+            guardrail_name="test", indices_to_delete=[0]
+        )
+
+        response = ResponsesAPIResponse(
+            id="resp_123",
+            created_at=1234567890,
+            model="gpt-4",
+            object="response",
+            status="completed",
+            output=[
+                {
+                    "type": "message",
+                    "id": "msg_123",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "Let me help."},
+                    ],
+                },
+                ResponseFunctionToolCall(
+                    arguments='{"action":"delete"}',
+                    call_id="call_1",
+                    name="dangerous_tool",
+                    type="function_call",
+                    id="fc_1",
+                    status="completed",
+                ),
+                ResponseFunctionToolCall(
+                    arguments='{"query":"hello"}',
+                    call_id="call_2",
+                    name="safe_tool",
+                    type="function_call",
+                    id="fc_2",
+                    status="completed",
+                ),
+            ],
+        )
+
+        result = await handler.process_output_response(
+            response=response,
+            guardrail_to_apply=guardrail,
+        )
+
+        # First tool call deleted, message and second tool call remain
+        assert len(result.output) == 2
+        # Message output
+        msg = result.output[0]
+        if isinstance(msg, dict):
+            assert msg["type"] == "message"
+        else:
+            assert msg.type == "message"
+        # Remaining tool call
+        remaining_tc = result.output[1]
+        assert remaining_tc.name == "safe_tool"
+
+    @pytest.mark.asyncio
+    async def test_full_tool_call_deletion(self):
+        """All function_call items deleted."""
+        handler = OpenAIResponsesHandler()
+        guardrail = MockToolCallDeletionGuardrail(
+            guardrail_name="test", indices_to_delete=[0, 1]
+        )
+
+        response = ResponsesAPIResponse(
+            id="resp_123",
+            created_at=1234567890,
+            model="gpt-4",
+            object="response",
+            status="completed",
+            output=[
+                {
+                    "type": "message",
+                    "id": "msg_123",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "Running tools."},
+                    ],
+                },
+                ResponseFunctionToolCall(
+                    arguments='{"x":1}',
+                    call_id="call_1",
+                    name="tool_a",
+                    type="function_call",
+                    id="fc_1",
+                    status="completed",
+                ),
+                ResponseFunctionToolCall(
+                    arguments='{"y":2}',
+                    call_id="call_2",
+                    name="tool_b",
+                    type="function_call",
+                    id="fc_2",
+                    status="completed",
+                ),
+            ],
+        )
+
+        result = await handler.process_output_response(
+            response=response,
+            guardrail_to_apply=guardrail,
+        )
+
+        # Only message output should remain
+        assert len(result.output) == 1
+        msg = result.output[0]
+        if isinstance(msg, dict):
+            assert msg["type"] == "message"
+        else:
+            assert msg.type == "message"
+
+    @pytest.mark.asyncio
+    async def test_no_deletion_regression(self):
+        """No deletion flag set — tool calls pass through unchanged."""
+        handler = OpenAIResponsesHandler()
+        guardrail = MockPassThroughGuardrail(guardrail_name="test")
+
+        response = ResponsesAPIResponse(
+            id="resp_123",
+            created_at=1234567890,
+            model="gpt-4",
+            object="response",
+            status="completed",
+            output=[
+                {
+                    "type": "message",
+                    "id": "msg_123",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "Running tool."},
+                    ],
+                },
+                ResponseFunctionToolCall(
+                    arguments='{"a":"b"}',
+                    call_id="call_1",
+                    name="my_tool",
+                    type="function_call",
+                    id="fc_1",
+                    status="completed",
+                ),
+            ],
+        )
+
+        result = await handler.process_output_response(
+            response=response,
+            guardrail_to_apply=guardrail,
+        )
+
+        assert len(result.output) == 2
+        tc = result.output[1]
+        assert tc.name == "my_tool"
+
+
+class MockDeletionWithReplacementGuardrail(CustomGuardrail):
+    """Mock guardrail that deletes all tool calls and adds replacement text."""
+
+    def __init__(self, guardrail_name: str, replacement_text: str):
+        super().__init__(
+            guardrail_name=guardrail_name,
+            guardrail_handles_tool_calls=True,
+        )
+        self.replacement_text = replacement_text
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = inputs.get("tool_calls", [])
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                tc["guardrail_deleted"] = True
+
+        texts = list(inputs.get("texts", []))
+        texts.append(self.replacement_text)
+
+        result: GenericGuardrailAPIInputs = {"texts": texts}
+        if tool_calls:
+            result["tool_calls"] = tool_calls  # type: ignore
+        return result
+
+
+class TestOpenAIResponsesReplacementText:
+    """Test adding replacement text when deleting tool calls."""
+
+    @pytest.mark.asyncio
+    async def test_tool_only_response_deletion_with_replacement_text(self):
+        """Tool-call-only response: delete all and inject replacement text."""
+        handler = OpenAIResponsesHandler()
+        guardrail = MockDeletionWithReplacementGuardrail(
+            guardrail_name="test",
+            replacement_text="Tool call blocked by policy.",
+        )
+
+        response = ResponsesAPIResponse(
+            id="resp_123",
+            created_at=1234567890,
+            model="gpt-4",
+            object="response",
+            status="completed",
+            output=[
+                ResponseFunctionToolCall(
+                    arguments='{"action":"delete"}',
+                    call_id="call_1",
+                    name="dangerous_tool",
+                    type="function_call",
+                    id="fc_1",
+                    status="completed",
+                ),
+            ],
+        )
+
+        result = await handler.process_output_response(
+            response=response,
+            guardrail_to_apply=guardrail,
+        )
+
+        # Tool call deleted, replacement message output injected
+        assert len(result.output) == 1
+        msg = result.output[0]
+        if isinstance(msg, dict):
+            assert msg["type"] == "message"
+            assert msg["content"][0]["text"] == "Tool call blocked by policy."
+        else:
+            assert msg.type == "message"
+
+    @pytest.mark.asyncio
+    async def test_tool_only_response_no_deletion_no_replacement(self):
+        """Tool-call-only response with passthrough: no text added."""
+        handler = OpenAIResponsesHandler()
+        guardrail = MockPassThroughGuardrail(guardrail_name="test")
+
+        response = ResponsesAPIResponse(
+            id="resp_123",
+            created_at=1234567890,
+            model="gpt-4",
+            object="response",
+            status="completed",
+            output=[
+                ResponseFunctionToolCall(
+                    arguments='{"a":"b"}',
+                    call_id="call_1",
+                    name="my_tool",
+                    type="function_call",
+                    id="fc_1",
+                    status="completed",
+                ),
+            ],
+        )
+
+        result = await handler.process_output_response(
+            response=response,
+            guardrail_to_apply=guardrail,
+        )
+
+        assert len(result.output) == 1
+        assert result.output[0].name == "my_tool"
 
 
 class TestOpenAIResponsesHandlerStreamingOutputProcessing:

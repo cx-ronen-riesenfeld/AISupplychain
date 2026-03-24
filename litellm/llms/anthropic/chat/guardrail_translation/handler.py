@@ -16,11 +16,15 @@ import json
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import remove_items_at_indices
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.experimental_pass_through.adapters.transformation import (
     LiteLLMAnthropicMessagesAdapter,
 )
-from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
+from litellm.llms.base_llm.guardrail_translation.base_translation import (
+    GUARDRAIL_DELETED_KEY,
+    BaseTranslation,
+)
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
 )
@@ -227,7 +231,8 @@ class AnthropicMessagesHandler(BaseTranslation):
 
         Override this method to customize how responses are applied.
         """
-        for task_idx, guardrail_response in enumerate(responses):
+        for task_idx in range(min(len(responses), len(task_mappings))):
+            guardrail_response = responses[task_idx]
             mapping = task_mappings[task_idx]
             msg_idx = cast(int, mapping[0])
             content_idx_optional = cast(Optional[int], mapping[1])
@@ -276,43 +281,24 @@ class AnthropicMessagesHandler(BaseTranslation):
         texts_to_check: List[str] = []
         images_to_check: List[str] = []
         tool_calls_to_check: List[ChatCompletionToolCallChunk] = []
-        task_mappings: List[Tuple[int, Optional[int]]] = []
-        # Track (content_index, None) for each text
+        task_mappings: List[
+            Tuple[int, Optional[int]]
+        ] = []  # (content_idx, None) for each text
+        tool_call_task_mappings: List[int] = []  # content_idx for each tool call
 
-        # Handle both dict and object responses
-        response_content: List[Any] = []
-        if isinstance(response, dict):
-            response_content = response.get("content", []) or []
-        elif hasattr(response, "content"):
-            content = getattr(response, "content", None)
-            response_content = content or []
-        else:
-            response_content = []
-
+        response_content = self._get_response_content(response) or []
         if not response_content:
             return response
 
         # Step 1: Extract all text content and tool calls from response
         for content_idx, content_block in enumerate(response_content):
-            # Handle both dict and Pydantic object content blocks
-            block_dict: Dict[str, Any] = {}
-            if isinstance(content_block, dict):
-                block_type = content_block.get("type")
-                block_dict = cast(Dict[str, Any], content_block)
-            elif hasattr(content_block, "type"):
-                block_type = getattr(content_block, "type", None)
-                # Convert Pydantic object to dict for processing
-                if hasattr(content_block, "model_dump"):
-                    block_dict = content_block.model_dump()
-                else:
-                    block_dict = {
-                        "type": block_type,
-                        "text": getattr(content_block, "text", None),
-                    }
-            else:
+            block_dict = self._content_block_to_dict(content_block)
+            if block_dict is None:
                 continue
 
+            block_type = block_dict.get("type")
             if block_type in ["text", "tool_use"]:
+                prev_tool_call_count = len(tool_calls_to_check)
                 self._extract_output_text_and_images(
                     content_block=block_dict,
                     content_idx=content_idx,
@@ -321,6 +307,9 @@ class AnthropicMessagesHandler(BaseTranslation):
                     task_mappings=task_mappings,
                     tool_calls_to_check=tool_calls_to_check,
                 )
+                # Track content_idx for any newly added tool calls
+                for _ in range(len(tool_calls_to_check) - prev_tool_call_count):
+                    tool_call_task_mappings.append(content_idx)
 
         # Step 2: Apply guardrail to all texts in batch
         if texts_to_check or tool_calls_to_check:
@@ -364,11 +353,29 @@ class AnthropicMessagesHandler(BaseTranslation):
             guardrailed_texts = guardrailed_inputs.get("texts", [])
 
             # Step 3: Map guardrail responses back to original response structure
-            await self._apply_guardrail_responses_to_output(
-                response=response,
-                responses=guardrailed_texts,
-                task_mappings=task_mappings,
-            )
+            if guardrailed_texts:
+                await self._apply_guardrail_responses_to_output(
+                    response=response,
+                    responses=guardrailed_texts,
+                    task_mappings=task_mappings,
+                )
+
+            # Step 4: Apply guardrailed tool calls back to response
+            # Use guardrailed results if returned, otherwise fall back to originals.
+            # Note: `is not None` (not `or`) so an empty list from the guardrail
+            # correctly signals "all tool calls deleted" rather than falling back.
+            guardrailed_tool_calls = guardrailed_inputs.get("tool_calls")
+            if tool_calls_to_check and guardrail_to_apply.guardrail_handles_tool_calls:
+                resolved = (
+                    guardrailed_tool_calls
+                    if guardrailed_tool_calls is not None
+                    else tool_calls_to_check
+                )
+                self._apply_guardrail_responses_to_output_tool_calls(
+                    response=response,
+                    tool_calls=resolved,
+                    task_mappings=tool_call_task_mappings,
+                )
 
         verbose_proxy_logger.debug(
             "Anthropic Messages: Processed output response: %s", response
@@ -419,7 +426,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                 if tool_calls_list:
                     guardrail_inputs["tool_calls"] = tool_calls_list
 
-                _guardrailed_inputs = await guardrail_to_apply.apply_guardrail(  # allow rejecting the response, if invalid
+                _guardrailed_inputs = await guardrail_to_apply.apply_guardrail(
+                    # allow rejecting the response, if invalid
                     inputs=guardrail_inputs,
                     request_data=request_data if request_data is not None else {},
                     input_type="response",
@@ -449,7 +457,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         2. Parsed dict objects (for backwards compatibility)
 
         SSE format example:
-            b'event: content_block_delta\\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" curious"}}\\n\\n'
+            b'event: content_block_delta\\ndata: {"type":"content_block_delta","index":0,"delta":{
+            "type":"text_delta","text":" curious"}}\\n\\n'
 
         Dict format example:
             {
@@ -534,7 +543,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         2. Parsed dict objects (for backwards compatibility)
 
         SSE format example:
-            b'event: message_delta\\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},...}\\n\\n'
+            b'event: message_delta\\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use",
+            "stop_sequence":null},...}\\n\\n'
 
         Dict format example:
             {
@@ -656,6 +666,31 @@ class AnthropicMessagesHandler(BaseTranslation):
                 tool_calls_to_check = []
             tool_calls_to_check.append(tool_call)
 
+    @staticmethod
+    def _content_block_to_dict(content_block: Any) -> Optional[Dict[str, Any]]:
+        """Convert a content block (dict or Pydantic object) to a dict, or None."""
+        if isinstance(content_block, dict):
+            return cast(Dict[str, Any], content_block)
+        elif hasattr(content_block, "type"):
+            if hasattr(content_block, "model_dump"):
+                return content_block.model_dump()
+            return {
+                "type": getattr(content_block, "type", None),
+                "text": getattr(content_block, "text", None),
+            }
+        return None
+
+    @staticmethod
+    def _get_response_content(
+        response: "AnthropicMessagesResponse",
+    ) -> Optional[List[Any]]:
+        """Extract the content list from a dict or Pydantic response, or None if unavailable."""
+        if isinstance(response, dict):
+            return response.get("content", []) or []
+        elif hasattr(response, "content"):
+            return getattr(response, "content", None) or []
+        return None
+
     async def _apply_guardrail_responses_to_output(
         self,
         response: "AnthropicMessagesResponse",
@@ -665,40 +700,157 @@ class AnthropicMessagesHandler(BaseTranslation):
         """
         Apply guardrail responses back to output response.
 
-        Override this method to customize how responses are applied.
+        Mapped texts replace existing content blocks. Extra texts beyond
+        task_mappings length are appended as new text content blocks — this
+        allows guardrails to inject replacement text into tool-call-only
+        responses that originally had no text.
         """
-        for task_idx, guardrail_response in enumerate(responses):
+        response_content = self._get_response_content(response)
+        if response_content is None:
+            return
+
+        # Apply mapped texts back to their original locations
+        for task_idx in range(min(len(responses), len(task_mappings))):
+            guardrail_response = responses[task_idx]
             mapping = task_mappings[task_idx]
             content_idx = cast(int, mapping[0])
 
-            # Handle both dict and object responses
-            response_content: List[Any] = []
-            if isinstance(response, dict):
-                response_content = response.get("content", []) or []
-            elif hasattr(response, "content"):
-                content = getattr(response, "content", None)
-                response_content = content or []
-            else:
-                continue
-
-            if not response_content:
-                continue
-
-            # Get the content block at the index
-            if content_idx >= len(response_content):
+            if not response_content or content_idx >= len(response_content):
                 continue
 
             content_block = response_content[content_idx]
 
             # Verify it's a text block and update the text field
-            # Handle both dict and Pydantic object content blocks
             if isinstance(content_block, dict):
                 if content_block.get("type") == "text":
-                    cast(Dict[str, Any], content_block)["text"] = guardrail_response
+                    content_block["text"] = guardrail_response
             elif (
                 hasattr(content_block, "type")
                 and getattr(content_block, "type", None) == "text"
             ):
-                # Update Pydantic object's text attribute
                 if hasattr(content_block, "text"):
                     content_block.text = guardrail_response
+
+        # Append extra texts as new content blocks
+        if len(responses) > len(task_mappings):
+            for extra_text in responses[len(task_mappings) :]:
+                response_content.append({"type": "text", "text": extra_text})
+
+    @staticmethod
+    def _apply_tool_call_to_content_block(
+        content_block: Any,
+        guardrailed_tool_call: Any,
+    ) -> None:
+        """Update a single content block's input/name from a guardrailed tool call."""
+        func = None
+        if (
+            isinstance(guardrailed_tool_call, dict)
+            and "function" in guardrailed_tool_call
+        ):
+            func = guardrailed_tool_call["function"]
+        elif hasattr(guardrailed_tool_call, "function"):
+            func = getattr(guardrailed_tool_call, "function", None)
+
+        if func is None:
+            return
+
+        new_arguments = (
+            func.get("arguments")
+            if isinstance(func, dict)
+            else getattr(func, "arguments", None)
+        )
+        new_name = (
+            func.get("name") if isinstance(func, dict) else getattr(func, "name", None)
+        )
+
+        if isinstance(content_block, dict):
+            if new_arguments is not None:
+                try:
+                    content_block["input"] = (
+                        json.loads(new_arguments)
+                        if isinstance(new_arguments, str)
+                        else new_arguments
+                    )
+                except json.JSONDecodeError:
+                    content_block["input"] = new_arguments
+            if new_name is not None:
+                content_block["name"] = new_name
+        else:
+            if new_arguments is not None:
+                try:
+                    parsed = (
+                        json.loads(new_arguments)
+                        if isinstance(new_arguments, str)
+                        else new_arguments
+                    )
+                except json.JSONDecodeError:
+                    parsed = new_arguments
+                if hasattr(content_block, "input"):
+                    content_block.input = parsed
+            if new_name is not None and hasattr(content_block, "name"):
+                content_block.name = new_name
+
+    def _apply_guardrail_responses_to_output_tool_calls(
+        self,
+        response: "AnthropicMessagesResponse",
+        tool_calls: List[Any],
+        task_mappings: List[int],
+    ) -> None:
+        """
+        Apply guardrailed tool calls back to output response content blocks.
+
+        Two-pass approach similar to the OpenAI Chat pattern:
+        1. Modify pass: update tool_use content blocks with modified arguments/name
+        2. Delete pass: remove content blocks marked with guardrail_deleted
+        """
+        response_content = self._get_response_content(response)
+        if not response_content:
+            return
+
+        # Pass 1: Modify non-deleted tool calls
+        indices_to_delete: List[int] = []
+        for task_idx, content_idx in enumerate(task_mappings):
+            if task_idx >= len(tool_calls):
+                continue
+
+            guardrailed_tool_call = tool_calls[task_idx]
+
+            # Check for deletion flag
+            is_deleted = False
+            if isinstance(guardrailed_tool_call, dict):
+                is_deleted = guardrailed_tool_call.get(GUARDRAIL_DELETED_KEY) is True
+            elif hasattr(guardrailed_tool_call, GUARDRAIL_DELETED_KEY):
+                is_deleted = (
+                    getattr(guardrailed_tool_call, GUARDRAIL_DELETED_KEY) is True
+                )
+
+            if is_deleted:
+                indices_to_delete.append(content_idx)
+                continue
+
+            # Strip internal metadata before field-level writeback
+            if isinstance(guardrailed_tool_call, dict):
+                guardrailed_tool_call.pop(GUARDRAIL_DELETED_KEY, None)
+
+            if content_idx < len(response_content):
+                self._apply_tool_call_to_content_block(
+                    response_content[content_idx], guardrailed_tool_call
+                )
+
+        # Pass 2: Delete marked content blocks
+        if indices_to_delete:
+            remove_items_at_indices(response_content, indices_to_delete)
+
+            # Update stop_reason if no tool_use blocks remain
+            has_tool_use = any(
+                (b.get("type") if isinstance(b, dict) else getattr(b, "type", None))
+                == "tool_use"
+                for b in response_content
+            )
+            if not has_tool_use:
+                if isinstance(response, dict):
+                    if response.get("stop_reason") == "tool_use":
+                        response["stop_reason"] = "end_turn"
+                elif hasattr(response, "stop_reason"):
+                    if getattr(response, "stop_reason", None) == "tool_use":
+                        response.stop_reason = "end_turn"

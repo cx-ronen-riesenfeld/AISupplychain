@@ -607,6 +607,16 @@ class BaseLitellmParams(
         description="When True, guardrails only receive the latest message for the relevant role (e.g., newest user input pre-call, newest assistant output post-call)",
     )
 
+    guardrail_handles_tool_calls: Optional[bool] = Field(
+        default=False,
+        description=(
+            "When True, modifications and deletions to tool calls returned by "
+            "apply_guardrail are written back to the response. When False "
+            "(default), tool calls are still passed to apply_guardrail for "
+            "inspection/validation but returned changes are not applied."
+        ),
+    )
+
     # Lakera specific params
     category_thresholds: Optional[LakeraCategoryThresholds] = Field(
         default=None,

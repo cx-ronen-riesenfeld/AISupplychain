@@ -413,6 +413,87 @@ curl -i  -X POST http://localhost:4000/v1/chat/completions \
 
 </details>
 
+## Handling Tool Calls
+
+When the LLM request or response contains tool calls, they are passed to `apply_guardrail` via `inputs["tool_calls"]` as a list of dicts for inspection and validation. You can:
+
+- **Inspect** tool calls and raise an exception to block the request — works by default
+- **Modify** a tool call by changing its fields (e.g. redact arguments) — requires `guardrail_handles_tool_calls: true`
+- **Delete** individual tool calls by setting `"guardrail_deleted": True` on the dict — requires `guardrail_handles_tool_calls: true`
+
+### Deleting Tool Calls
+
+To modify or delete tool calls, set `guardrail_handles_tool_calls: true` in your guardrail config. Without this, tool calls are passed for inspection only — any modifications returned by `apply_guardrail` are not written back.
+
+```yaml
+guardrails:
+  - guardrail_name: my_tool_filter
+    litellm_params:
+      guardrail: custom_guardrail.ToolFilterGuardrail
+      mode: post_call
+      guardrail_handles_tool_calls: true
+```
+
+To selectively remove tool calls that violate policy while keeping the rest, set `"guardrail_deleted": True` on the tool call dict:
+
+```python
+from typing import Any, Literal, Optional
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.types.utils import GenericGuardrailAPIInputs
+
+BLOCKED_TOOLS = {"run_shell_command", "delete_database"}
+
+class ToolFilterGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = inputs.get("tool_calls", [])
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                name = tc.get("function", {}).get("name", "")
+                if name in BLOCKED_TOOLS:
+                    tc["guardrail_deleted"] = True
+
+        return inputs
+```
+
+**Behavior when tool calls are deleted:**
+
+- **Partial deletion**: Only the marked tool calls are removed; the rest remain in the request/response.
+- **Full deletion (all tool calls removed)**:
+  - For **input** messages: the `"tool_calls"` key is removed from the message dict.
+  - For **output** responses: the tool calls are removed and the stop/finish reason is updated — OpenAI Chat changes `finish_reason` from `"tool_calls"` to `"stop"`, Anthropic changes `stop_reason` from `"tool_use"` to `"end_turn"`.
+
+### Adding Replacement Text
+
+When deleting tool calls, you can inject replacement text by appending to the `texts` list. This is useful for tool-call-only responses that have no existing text content:
+
+```python
+class ToolFilterGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        tool_calls = inputs.get("tool_calls", [])
+        blocked = False
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                name = tc.get("function", {}).get("name", "")
+                if name in BLOCKED_TOOLS:
+                    tc["guardrail_deleted"] = True
+                    blocked = True
+
+        if blocked:
+            texts = list(inputs.get("texts", []))
+            texts.append("Some tool calls were blocked by policy.")
+            inputs["texts"] = texts
+
+        return inputs
+```
+
+Extra texts beyond the original count are appended as new content — existing text is not affected.
+
 ## ✨ Pass additional parameters to guardrail
 
 :::info

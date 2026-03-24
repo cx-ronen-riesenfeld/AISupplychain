@@ -35,7 +35,7 @@ class MockGuardrail(CustomGuardrail):
     """Mock guardrail for testing that transforms text and tool calls"""
 
     def __init__(self, guardrail_name: str = "test"):
-        super().__init__(guardrail_name=guardrail_name)
+        super().__init__(guardrail_name=guardrail_name, guardrail_handles_tool_calls=True)
         self.last_inputs = None
         self.last_request_data = None
         self.tool_calls_modified = False
@@ -879,6 +879,720 @@ class TestOpenAIChatCompletionsHandlerStreamingOutput:
 
         # Should return the responses
         assert result == responses_so_far
+
+
+class MockDeletingGuardrail(CustomGuardrail):
+    """Mock guardrail that deletes tool calls based on function name"""
+
+    def __init__(
+        self,
+        names_to_delete: List[str],
+        names_to_modify: Optional[List[str]] = None,
+        guardrail_name: str = "test-deleter",
+    ):
+        super().__init__(guardrail_name=guardrail_name, guardrail_handles_tool_calls=True)
+        self.names_to_delete = names_to_delete
+        self.names_to_modify = names_to_modify or []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = inputs.get("tool_calls", [])
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                name = tc.get("function", {}).get("name", "")
+                if name in self.names_to_delete:
+                    tc["guardrail_deleted"] = True
+                elif name in self.names_to_modify:
+                    tc["function"]["arguments"] = '{"modified": true}'
+
+        result: GenericGuardrailAPIInputs = {"texts": inputs.get("texts", [])}
+        if tool_calls:
+            result["tool_calls"] = tool_calls  # type: ignore
+        return result
+
+
+class TestGuardrailDeletedOutputToolCalls:
+    """Test guardrail_deleted support for output (response) tool calls"""
+
+    @pytest.mark.asyncio
+    async def test_partial_deletion_output(self):
+        """One of two tool calls is deleted; the other remains"""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletingGuardrail(names_to_delete=["dangerous_func"])
+
+        response = ModelResponse(
+            id="chatcmpl-1",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_safe",
+                                type="function",
+                                function=Function(
+                                    name="safe_func",
+                                    arguments='{"x": 1}',
+                                ),
+                            ),
+                            ChatCompletionMessageToolCall(
+                                id="call_bad",
+                                type="function",
+                                function=Function(
+                                    name="dangerous_func",
+                                    arguments='{"y": 2}',
+                                ),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        assert len(response.choices[0].message.tool_calls) == 1
+        assert response.choices[0].message.tool_calls[0].function.name == "safe_func"
+        assert response.choices[0].finish_reason == "tool_calls"
+
+    @pytest.mark.asyncio
+    async def test_full_deletion_output(self):
+        """All tool calls deleted → tool_calls=None, finish_reason='stop'"""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletingGuardrail(
+            names_to_delete=["func_a", "func_b"]
+        )
+
+        response = ModelResponse(
+            id="chatcmpl-2",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_a",
+                                type="function",
+                                function=Function(
+                                    name="func_a",
+                                    arguments="{}",
+                                ),
+                            ),
+                            ChatCompletionMessageToolCall(
+                                id="call_b",
+                                type="function",
+                                function=Function(
+                                    name="func_b",
+                                    arguments="{}",
+                                ),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        assert response.choices[0].message.tool_calls is None
+        assert response.choices[0].finish_reason == "stop"
+
+    @pytest.mark.asyncio
+    async def test_no_deletion_regression(self):
+        """No guardrail_deleted field → existing behavior unchanged"""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletingGuardrail(names_to_delete=[])  # deletes nothing
+
+        response = ModelResponse(
+            id="chatcmpl-3",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_1",
+                                type="function",
+                                function=Function(
+                                    name="get_weather",
+                                    arguments='{"loc": "NYC"}',
+                                ),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        assert len(response.choices[0].message.tool_calls) == 1
+        assert response.choices[0].message.tool_calls[0].function.name == "get_weather"
+        assert response.choices[0].finish_reason == "tool_calls"
+
+    @pytest.mark.asyncio
+    async def test_mixed_modify_and_delete_output(self):
+        """Some tool calls modified, some deleted"""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletingGuardrail(
+            names_to_delete=["bad_func"],
+            names_to_modify=["good_func"],
+        )
+
+        response = ModelResponse(
+            id="chatcmpl-4",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_good",
+                                type="function",
+                                function=Function(
+                                    name="good_func",
+                                    arguments='{"original": true}',
+                                ),
+                            ),
+                            ChatCompletionMessageToolCall(
+                                id="call_bad",
+                                type="function",
+                                function=Function(
+                                    name="bad_func",
+                                    arguments='{"secret": "data"}',
+                                ),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        assert len(response.choices[0].message.tool_calls) == 1
+        remaining = response.choices[0].message.tool_calls[0]
+        assert remaining.function.name == "good_func"
+        assert remaining.function.arguments == '{"modified": true}'
+        assert response.choices[0].finish_reason == "tool_calls"
+
+
+class TestGuardrailDeletedInputToolCalls:
+    """Test guardrail_deleted support for input (request) tool calls"""
+
+    @pytest.mark.asyncio
+    async def test_partial_deletion_input(self):
+        """One of two input tool calls is deleted"""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletingGuardrail(names_to_delete=["banned_tool"])
+
+        data = {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_ok",
+                            "type": "function",
+                            "function": {
+                                "name": "allowed_tool",
+                                "arguments": '{"a": 1}',
+                            },
+                        },
+                        {
+                            "id": "call_ban",
+                            "type": "function",
+                            "function": {
+                                "name": "banned_tool",
+                                "arguments": '{"b": 2}',
+                            },
+                        },
+                    ],
+                }
+            ]
+        }
+
+        await handler.process_input_messages(data, guardrail)
+
+        tool_calls = data["messages"][0]["tool_calls"]
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "allowed_tool"
+
+    @pytest.mark.asyncio
+    async def test_full_deletion_input(self):
+        """All input tool calls deleted → tool_calls key removed from message"""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletingGuardrail(names_to_delete=["func_x"])
+
+        data = {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_x",
+                            "type": "function",
+                            "function": {
+                                "name": "func_x",
+                                "arguments": "{}",
+                            },
+                        },
+                    ],
+                }
+            ]
+        }
+
+        await handler.process_input_messages(data, guardrail)
+
+        assert "tool_calls" not in data["messages"][0]
+
+
+class MockFalseDeleteGuardrail(CustomGuardrail):
+    """Mock guardrail that sets guardrail_deleted to False (should NOT delete)"""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = inputs.get("tool_calls", [])
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                tc["guardrail_deleted"] = False
+        result: GenericGuardrailAPIInputs = {"texts": inputs.get("texts", [])}
+        if tool_calls:
+            result["tool_calls"] = tool_calls  # type: ignore
+        return result
+
+
+class TestGuardrailDeletedEdgeCases:
+    """Edge case tests for guardrail_deleted behavior"""
+
+    @pytest.mark.asyncio
+    async def test_guardrail_deleted_false_does_not_delete(self):
+        """guardrail_deleted: False should NOT delete tool calls"""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockFalseDeleteGuardrail(guardrail_name="test-false")
+
+        response = ModelResponse(
+            id="chatcmpl-false",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_1",
+                                type="function",
+                                function=Function(
+                                    name="some_func",
+                                    arguments='{"a": 1}',
+                                ),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        assert len(response.choices[0].message.tool_calls) == 1
+        assert response.choices[0].message.tool_calls[0].function.name == "some_func"
+        assert response.choices[0].finish_reason == "tool_calls"
+
+    @pytest.mark.asyncio
+    async def test_non_contiguous_deletion_output(self):
+        """Delete indices 0 and 2, keep index 1"""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletingGuardrail(
+            names_to_delete=["func_a", "func_c"]
+        )
+
+        response = ModelResponse(
+            id="chatcmpl-noncontig",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_a",
+                                type="function",
+                                function=Function(
+                                    name="func_a",
+                                    arguments="{}",
+                                ),
+                            ),
+                            ChatCompletionMessageToolCall(
+                                id="call_b",
+                                type="function",
+                                function=Function(
+                                    name="func_b",
+                                    arguments="{}",
+                                ),
+                            ),
+                            ChatCompletionMessageToolCall(
+                                id="call_c",
+                                type="function",
+                                function=Function(
+                                    name="func_c",
+                                    arguments="{}",
+                                ),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        assert len(response.choices[0].message.tool_calls) == 1
+        assert response.choices[0].message.tool_calls[0].function.name == "func_b"
+        assert response.choices[0].message.tool_calls[0].id == "call_b"
+        assert response.choices[0].finish_reason == "tool_calls"
+
+
+class MockDeletionWithReplacementGuardrail(CustomGuardrail):
+    """Mock guardrail that deletes all tool calls and adds replacement text."""
+
+    def __init__(self, guardrail_name: str, replacement_text: str):
+        super().__init__(guardrail_name=guardrail_name, guardrail_handles_tool_calls=True)
+        self.replacement_text = replacement_text
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = inputs.get("tool_calls", [])
+        for tc in tool_calls:
+            if isinstance(tc, dict):
+                tc["guardrail_deleted"] = True
+
+        texts = list(inputs.get("texts", []))
+        texts.append(self.replacement_text)
+
+        result: GenericGuardrailAPIInputs = {"texts": texts}
+        if tool_calls:
+            result["tool_calls"] = tool_calls  # type: ignore
+        return result
+
+
+class TestGuardrailReplacementText:
+    """Test adding replacement text when deleting tool calls from tool-call-only responses."""
+
+    @pytest.mark.asyncio
+    async def test_tool_only_response_deletion_with_replacement_text(self):
+        """Tool-call-only response: delete all tool calls and inject replacement text."""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletionWithReplacementGuardrail(
+            guardrail_name="test",
+            replacement_text="Tool call blocked by policy.",
+        )
+
+        response = ModelResponse(
+            id="chatcmpl-1",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_1",
+                                type="function",
+                                function=Function(
+                                    name="dangerous_tool",
+                                    arguments='{"action":"delete"}',
+                                ),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        # Tool calls should be deleted
+        assert response.choices[0].message.tool_calls is None
+        assert response.choices[0].finish_reason == "stop"
+        # Replacement text should be injected
+        assert response.choices[0].message.content == "Tool call blocked by policy."
+
+    @pytest.mark.asyncio
+    async def test_tool_only_response_no_deletion_no_replacement(self):
+        """Tool-call-only response with passthrough guardrail: no text added."""
+        handler = OpenAIChatCompletionsHandler()
+
+        class PassThrough(CustomGuardrail):
+            async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+                return inputs
+
+        guardrail = PassThrough(guardrail_name="test")
+
+        response = ModelResponse(
+            id="chatcmpl-2",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_1",
+                                type="function",
+                                function=Function(
+                                    name="my_tool",
+                                    arguments="{}",
+                                ),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        # Tool calls should remain, no text added
+        assert response.choices[0].message.tool_calls is not None
+        assert len(response.choices[0].message.tool_calls) == 1
+        assert response.choices[0].message.content is None
+
+    @pytest.mark.asyncio
+    async def test_mixed_text_and_tool_calls_with_replacement(self):
+        """Response with both text and tool calls: existing text preserved, extra appended."""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletionWithReplacementGuardrail(
+            guardrail_name="test",
+            replacement_text="Tool removed.",
+        )
+
+        response = ModelResponse(
+            id="chatcmpl-3",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content="Let me help.",
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_1",
+                                type="function",
+                                function=Function(
+                                    name="bad_tool",
+                                    arguments="{}",
+                                ),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        # Tool calls deleted, text preserved with replacement appended
+        assert response.choices[0].message.tool_calls is None
+        assert response.choices[0].message.content == "Let me help.\nTool removed."
+
+
+class TestGuardrailHandlesToolCallsFlag:
+    """Test guardrail_handles_tool_calls flag controls apply-back, not inspection."""
+
+    @pytest.mark.asyncio
+    async def test_default_flag_passes_tool_calls_for_inspection(self):
+        """Default guardrail (flag=False) still receives tool calls for inspection."""
+        handler = OpenAIChatCompletionsHandler()
+
+        class InspectingGuardrail(CustomGuardrail):
+            def __init__(self):
+                super().__init__(guardrail_name="inspector")
+                self.received_tool_calls = None
+
+            async def apply_guardrail(
+                self, inputs, request_data, input_type, logging_obj=None
+            ):
+                self.received_tool_calls = inputs.get("tool_calls")
+                return inputs
+
+        guardrail = InspectingGuardrail()
+        assert guardrail.guardrail_handles_tool_calls is False
+
+        response = ModelResponse(
+            id="chatcmpl-1",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_1",
+                                type="function",
+                                function=Function(name="my_tool", arguments="{}"),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        # Guardrail SHOULD be called and receive tool calls for inspection
+        assert guardrail.received_tool_calls is not None
+        assert len(guardrail.received_tool_calls) == 1
+        # But apply-back should NOT happen — tool calls unchanged
+        assert response.choices[0].message.tool_calls is not None
+        assert len(response.choices[0].message.tool_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_flag_true_enables_apply_back(self):
+        """Guardrail with flag=True enables tool call deletion."""
+        handler = OpenAIChatCompletionsHandler()
+        guardrail = MockDeletionWithReplacementGuardrail(
+            guardrail_name="test",
+            replacement_text="Blocked.",
+        )
+        assert guardrail.guardrail_handles_tool_calls is True
+
+        response = ModelResponse(
+            id="chatcmpl-2",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="tool_calls",
+                    index=0,
+                    message=Message(
+                        content=None,
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionMessageToolCall(
+                                id="call_1",
+                                type="function",
+                                function=Function(name="my_tool", arguments="{}"),
+                            ),
+                        ],
+                    ),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        # Tool calls should be deleted and replacement text injected
+        assert response.choices[0].message.tool_calls is None
+        assert response.choices[0].message.content == "Blocked."
+
+    @pytest.mark.asyncio
+    async def test_default_flag_still_processes_text_responses(self):
+        """Default guardrail (flag=False) still processes text responses normally."""
+        handler = OpenAIChatCompletionsHandler()
+
+        class DefaultGuardrail(CustomGuardrail):
+            def __init__(self):
+                super().__init__(guardrail_name="default")
+                self.was_called = False
+
+            async def apply_guardrail(
+                self, inputs, request_data, input_type, logging_obj=None
+            ):
+                self.was_called = True
+                return inputs
+
+        guardrail = DefaultGuardrail()
+
+        response = ModelResponse(
+            id="chatcmpl-3",
+            created=1,
+            model="gpt-4",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    finish_reason="stop",
+                    index=0,
+                    message=Message(content="Hello!", role="assistant"),
+                )
+            ],
+        )
+
+        await handler.process_output_response(response, guardrail)
+
+        # Text-only response should still be processed
+        assert guardrail.was_called is True
 
 
 if __name__ == "__main__":
