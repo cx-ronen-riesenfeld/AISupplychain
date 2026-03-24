@@ -152,6 +152,25 @@ def get_secret_from_manager(  # noqa: PLR0915
         except Exception as e:
             print_verbose(f"An error occurred - {str(e)}")
             raise e
+            
+    elif key_manager == KeyManagementSystem.DOCKER.value:
+        from litellm.secret_managers.docker_secret_manager import DockerSecretManager
+
+        if isinstance(client, DockerSecretManager):
+            try:
+                secret = client.sync_read_secret(secret_name=secret_name)
+                if secret is None:
+                    raise ValueError(
+                        f"No secret found in Docker secrets for {secret_name!r}. "
+                        f"Falling back to environment variable."
+                    )
+            except Exception as e:
+                print_verbose(f"An error occurred - {str(e)}")
+                raise e
+        else:
+            raise ValueError(
+                f"Docker secret manager client must be an instance of DockerSecretManager, got {type(client).__name__}"
+            )
 
     elif key_manager == KeyManagementSystem.CUSTOM.value:
         # Check if client is a CustomSecretManager instance
